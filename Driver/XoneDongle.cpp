@@ -389,7 +389,9 @@ kern_return_t XoneDongle::OpenPipes(IOUSBHostInterface *interface) {
     if (ret != kIOReturnSuccess) return ret;
     ret = CreateActionPairTick(0, &ivars->pairAction);
     if (ret != kIOReturnSuccess) return ret;
-    return ivars->pairTimer->SetHandler(ivars->pairAction);
+    ret = ivars->pairTimer->SetHandler(ivars->pairAction);
+    if (ret != kIOReturnSuccess) return ret;
+    return ivars->pairTimer->SetEnable(false);
 }
 
 // MARK: - MT7612U Register & eFuse I/O
@@ -1137,11 +1139,12 @@ void XoneDongle::HandleTogglePairing(bool enable) {
         ivars->pairingDeadlineMs = nowMs() + kPairingMs;
         ivars->pairingScanIdx = ivars->channelIdx;
         __c11_atomic_store(&ivars->lastWlanRxMs, nowMs(), __ATOMIC_RELEASE);
+        ivars->pairTimer->SetEnable(true);
         uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + kPairScanMs * 1000000ULL;
         ivars->pairTimer->WakeAtTime(kIOTimerClockUptimeRaw, deadline, 200000000ULL);
         PublishStatus("Pairing mode active (60s)", "Pairing button pressed");
     } else {
-        ivars->pairTimer->WakeAtTime(kIOTimerClockUptimeRaw, UINT64_MAX, 0);
+        ivars->pairTimer->SetEnable(false);
         PublishStatus(ivars->clientCount > 0 ? "Gamepad active" : "Radio ready",
                       "Pairing disabled");
     }
