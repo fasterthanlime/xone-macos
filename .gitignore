@@ -1,0 +1,5 @@
+build/
+Firmware/*.bin
+Driver/FirmwareData.h
+.DS_Store
+*.xcuserdata
