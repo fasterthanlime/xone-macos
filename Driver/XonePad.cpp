@@ -80,6 +80,7 @@ OSDictionary *XonePad::newDeviceDescription() {
     OSDictionarySetUInt64Value(description, "LocationID", loc);
     OSDictionarySetStringValue(description, "Manufacturer", "Microsoft");
     OSDictionarySetStringValue(description, "Product", "Xbox Wireless Controller");
+    OSDictionarySetStringValue(description, "Transport", "Bluetooth");
     char serial[24] = {};
     if (ivars->dongle && ivars->dongle->CopyPendingSerial(serial, sizeof(serial))) {
         OSDictionarySetStringValue(description, "SerialNumber", serial);
