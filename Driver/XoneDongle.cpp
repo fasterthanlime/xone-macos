@@ -152,8 +152,8 @@ kern_return_t XoneDongle::OpenPipes(IOUSBHostInterface *interface) {
     }
     ivars->ctrlWord = reinterpret_cast<uint32_t *>(ctrlRange.address);
 
-    // Firmware bulk OUT buffer
-    ret = interface->CreateIOBuffer(kIOMemoryDirectionOut, kFwBufSize, &ivars->fwBuf);
+    // Firmware bulk OUT buffer (kIOMemoryDirectionInOut required so CPU can write to it in DriverKit)
+    ret = interface->CreateIOBuffer(kIOMemoryDirectionInOut, kFwBufSize, &ivars->fwBuf);
     if (ret != kIOReturnSuccess) return ret;
     IOAddressSegment fwRange = {};
     ret = ivars->fwBuf->GetAddressRange(&fwRange);
@@ -163,7 +163,7 @@ kern_return_t XoneDongle::OpenPipes(IOUSBHostInterface *interface) {
     ivars->fwBytes = reinterpret_cast<uint8_t *>(fwRange.address);
 
     // Drain bulk IN buffer for quiescing warm-booted dongles
-    ret = interface->CreateIOBuffer(kIOMemoryDirectionIn, mt76::kDrainLen, &ivars->drainBuf);
+    ret = interface->CreateIOBuffer(kIOMemoryDirectionInOut, mt76::kDrainLen, &ivars->drainBuf);
     if (ret != kIOReturnSuccess) return ret;
 
     return kIOReturnSuccess;
