@@ -7,8 +7,8 @@ Native macOS DriverKit driver for the **Microsoft Xbox Wireless Adapter for Wind
 ## Status
 
 - [x] **Stage 1 — Firmware & MT7612U bring-up:** USB interface matching (`045e:02e6` / `045e:02fe`), eFuse MAC read, official Microsoft firmware (`FW_ACC_00U.bin`) upload, RF patch, and MCU boot.
-- [ ] **Stage 2 — Wireless pairing & association:** Porting `mt76` 5 GHz/2.4 GHz radio initialization and `dongle.c` pairing/beacon/client state machine.
-- [ ] **Stage 3 — GIP → `IOUserHIDDevice`:** Exposing paired Xbox One / Series controllers as native macOS gamepads (`GCController`) with rumble.
+- [x] **Stage 2 — Wireless pairing & association:** `mt76` 5 GHz/2.4 GHz radio initialization and `dongle.c` pairing/beacon/client state machine (verified live on `045e:02e6` + `045e:02dd` controller).
+- [x] **Stage 3 — GIP → `IOUserHIDDevice`:** Exposing paired Xbox One / Series controllers as native macOS gamepads (`GCController`, `045e:02fd`) with full 4-motor rumble.
 
 ## Build & Install
 

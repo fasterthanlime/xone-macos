@@ -9,8 +9,10 @@
 #include <time.h>
 #include <USBDriverKit/USBDriverKit.h>
 #include "FirmwareData.h"
+#include "GipProtocol.h"
 #include "MT76Defs.h"
 #include "XoneDongle.h"
+#include "XonePad.h"
 
 namespace {
 constexpr uint32_t kUsbTimeoutMs   = 1000;
@@ -49,11 +51,26 @@ struct RxSlotContext {
     uint32_t index;
 };
 
+struct GipRxBuf {
+    uint8_t wcid;
+    uint32_t len;
+    uint64_t ts;
+    uint8_t data[128];
+};
+
 struct ClientSlot {
     bool active;
+    bool announced;
+    bool gotInput;
+    bool guideDown;
     uint8_t wcid;  // 1..16
+    uint8_t gipSeq;
     uint8_t addr[6];
     uint64_t associatedAtMs;
+    gip::InputPacket lastInput;
+    XonePad *pad;
+    IOBufferMemoryDescriptor *reportBuf;
+    uint8_t *reportBytes;
 };
 
 uint64_t nowMs() {
@@ -151,6 +168,11 @@ bool XoneDongle::init() {
 
 void XoneDongle::free() {
     if (ivars) {
+        for (uint32_t i = 0; i < mt76::kMaxClients; i++) {
+            OSSafeReleaseNULL(ivars->clients[i].pad);
+            OSSafeReleaseNULL(ivars->clients[i].reportBuf);
+            ivars->clients[i].reportBytes = nullptr;
+        }
         OSSafeReleaseNULL(ivars->pairTimer);
         OSSafeReleaseNULL(ivars->pairAction);
         for (uint32_t i = 0; i < kNumCmdRx; i++) {
@@ -236,6 +258,16 @@ kern_return_t IMPL(XoneDongle, Stop) {
     }
     PublishStatus("Stopping", nullptr);
 
+    for (uint32_t i = 0; i < mt76::kMaxClients; i++) {
+        if (ivars->clients[i].pad) {
+            ivars->clients[i].pad->Terminate(0);
+            OSSafeReleaseNULL(ivars->clients[i].pad);
+        }
+        OSSafeReleaseNULL(ivars->clients[i].reportBuf);
+        ivars->clients[i].reportBytes = nullptr;
+        ivars->clients[i].active = false;
+    }
+
     if (ivars->outPipe) ivars->outPipe->Abort(0, kIOReturnAborted, nullptr);
     if (ivars->inWlanPipe) ivars->inWlanPipe->Abort(0, kIOReturnAborted, nullptr);
     if (ivars->inCmdPipe) ivars->inCmdPipe->Abort(0, kIOReturnAborted, nullptr);
@@ -245,6 +277,11 @@ kern_return_t IMPL(XoneDongle, Stop) {
     this->retain();
     void (^finish)(void) = ^{
         if (__c11_atomic_fetch_sub(&waiting, 1U, __ATOMIC_ACQ_REL) > 1) return;
+        for (uint32_t i = 0; i < mt76::kMaxClients; i++) {
+            OSSafeReleaseNULL(ivars->clients[i].pad);
+            OSSafeReleaseNULL(ivars->clients[i].reportBuf);
+            ivars->clients[i].reportBytes = nullptr;
+        }
         OSSafeReleaseNULL(ivars->pairTimer);
         OSSafeReleaseNULL(ivars->pairAction);
         for (uint32_t i = 0; i < kNumCmdRx; i++) OSSafeReleaseNULL(ivars->cmdRxAction[i]);
@@ -1161,8 +1198,10 @@ void XoneDongle::HandleAddClient(const uint8_t addr[6]) {
     uint8_t wcid = static_cast<uint8_t>(slot + 1);
     if (AssociateClient(wcid, addr) != kIOReturnSuccess) return;
 
+    ivars->clients[slot] = {};
     ivars->clients[slot].active = true;
     ivars->clients[slot].wcid = wcid;
+    ivars->clients[slot].gipSeq = 1;
     memcpy(ivars->clients[slot].addr, addr, 6);
     ivars->clients[slot].associatedAtMs = nowMs();
     ivars->clientCount++;
@@ -1182,6 +1221,12 @@ void XoneDongle::HandleRemoveClient(uint8_t wcid, const uint8_t *addr) {
     if (addr && memcmp(c.addr, addr, 6) != 0) return;
 
     c.active = false;
+    if (c.pad) {
+        c.pad->Terminate(0);
+        OSSafeReleaseNULL(c.pad);
+    }
+    OSSafeReleaseNULL(c.reportBuf);
+    c.reportBytes = nullptr;
     if (ivars->clientCount > 0) ivars->clientCount--;
     RemoveClientHw(wcid);
     if (ivars->clientCount == 0 && !ivars->pairing) SetLedMode(mt76::kLedOff);
@@ -1189,6 +1234,191 @@ void XoneDongle::HandleRemoveClient(uint8_t wcid, const uint8_t *addr) {
     char msg[64];
     snprintf(msg, sizeof(msg), "Disconnected wcid=%u", wcid);
     PublishStatus(ivars->clientCount > 0 ? "Controller associated" : "Radio ready", msg);
+}
+
+// MARK: - GIP Framing & XonePad Bridge (workQueue)
+
+kern_return_t XoneDongle::SendGipPacket(uint8_t wcid, uint8_t cmd, uint8_t opts, uint8_t seq,
+                                        const void *payload, uint8_t payloadLen) {
+    if (wcid == 0 || wcid > mt76::kMaxClients || payloadLen > 58) return kIOReturnBadArgument;
+    ClientSlot &c = ivars->clients[wcid - 1];
+    if (!c.active) return kIOReturnNotReady;
+
+    if (seq == 0) {
+        if (c.gipSeq == 0) c.gipSeq = 1;
+        seq = c.gipSeq++;
+        if (c.gipSeq == 0) c.gipSeq = 1;
+    }
+
+    uint8_t gipBuf[4 + 58] = {};
+    uint32_t gipHdrLen = gip::encodeSimpleHeader(gipBuf, cmd, opts, seq, payloadLen);
+    if (payload && payloadLen > 0) memcpy(gipBuf + gipHdrLen, payload, payloadLen);
+    uint32_t gipLen = gipHdrLen + payloadLen;
+
+    uint8_t wcidInfo[8] = {0x00, 0x00, 0x00, static_cast<uint8_t>(wcid - 1), 0, 0, 0, 0};
+
+    mt76::TxWI txwi = {};
+    txwi.flags = mt76::kTxwiFlagsMpduDensity4;
+    txwi.rate = mt76::kTxwiRateOfdm;
+    txwi.ackCtl = mt76::kTxwiAckCtlReq;
+    txwi.wcid = static_cast<uint8_t>(wcid - 1);
+    txwi.lenCtl = static_cast<uint16_t>(sizeof(mt76::QosHdr) + gipLen);
+
+    mt76::QosHdr qos = {};
+    qos.frameControl = mt76::kFcFtypeData | mt76::kFcStypeQosData | mt76::kFcFromDs;
+    qos.durationId = 144;
+    memcpy(qos.addr1, c.addr, 6);
+    memcpy(qos.addr2, ivars->mac, 6);
+    memcpy(qos.addr3, ivars->mac, 6);
+
+    uint8_t body[sizeof(wcidInfo) + sizeof(txwi) + sizeof(qos) + 2 + sizeof(gipBuf)] = {};
+    uint32_t off = 0;
+    memcpy(body + off, wcidInfo, sizeof(wcidInfo)); off += sizeof(wcidInfo);
+    memcpy(body + off, &txwi, sizeof(txwi));        off += sizeof(txwi);
+    memcpy(body + off, &qos, sizeof(qos));          off += sizeof(qos);
+    off += 2;  // 2-byte L2 padding between QoS header and GIP payload
+    memcpy(body + off, gipBuf, gipLen);             off += gipLen;
+
+    return SendCommand(mt76::kCmdNone, body, off, false);
+}
+
+void XoneDongle::CreatePadForClient(uint8_t wcid) {
+    ClientSlot &c = ivars->clients[wcid - 1];
+    if (c.pad) return;
+
+    if (!c.reportBuf) {
+        kern_return_t r = IOBufferMemoryDescriptor::Create(
+            kIOMemoryDirectionInOut, gip::kHidReportSize, 0, &c.reportBuf);
+        if (r != kIOReturnSuccess || !c.reportBuf) return;
+        if (c.reportBuf->SetLength(gip::kHidReportSize) != kIOReturnSuccess) return;
+        IOAddressSegment seg = {};
+        if (c.reportBuf->GetAddressRange(&seg) != kIOReturnSuccess || seg.address == 0 ||
+            seg.length < gip::kHidReportSize) {
+            return;
+        }
+        c.reportBytes = reinterpret_cast<uint8_t *>(seg.address);
+    }
+
+    IOService *service = nullptr;
+    if (Create(this, "PadProperties", &service) != kIOReturnSuccess || !service) return;
+    c.pad = OSDynamicCast(XonePad, service);
+    if (!c.pad) {
+        service->Terminate(0);
+        OSSafeReleaseNULL(service);
+        return;
+    }
+    c.pad->SetWcid(wcid);
+}
+
+void XoneDongle::HandleGipRx(uint8_t wcid, const uint8_t *data, uint32_t len, uint64_t ts) {
+    if (wcid == 0 || wcid > mt76::kMaxClients) return;
+    ClientSlot &c = ivars->clients[wcid - 1];
+    if (!c.active) return;
+
+    uint32_t pos = 0;
+    while (pos + 4 <= len) {
+        gip::Header hdr = {};
+        uint32_t hdrLen = gip::decodeHeader(data + pos, len - pos, &hdr);
+        if (hdrLen == 0 || pos + hdrLen + hdr.packetLength > len) break;
+
+        const uint8_t *pkt = data + pos + hdrLen;
+        uint32_t pktLen = hdr.packetLength;
+        pos += hdrLen + pktLen;
+
+        if (hdr.options & gip::kOptAcknowledge) {
+            uint8_t ack[9] = {};
+            ack[1] = hdr.command;
+            ack[2] = hdr.options;
+            uint16_t l16 = static_cast<uint16_t>(pktLen);
+            memcpy(ack + 3, &l16, 2);
+            SendGipPacket(wcid, gip::kCmdAcknowledge, gip::kOptInternal, hdr.sequence, ack,
+                          sizeof(ack));
+        }
+
+        switch (hdr.command) {
+            case gip::kCmdAnnounce: {
+                if (!c.announced) {
+                    c.announced = true;
+                    uint8_t pwrOn = 0x00;
+                    SendGipPacket(wcid, gip::kCmdPower, gip::kOptInternal, 0, &pwrOn, 1);
+                    uint8_t ledOn[3] = {0x00, 0x01, 20};
+                    SendGipPacket(wcid, gip::kCmdLed, gip::kOptInternal, 0, ledOn, sizeof(ledOn));
+                    uint8_t authDone[2] = {0x01, 0x00};
+                    SendGipPacket(wcid, gip::kCmdAuthenticate, gip::kOptInternal, 0, authDone,
+                                  sizeof(authDone));
+                    gip::RumblePacket stopRumble = {};
+                    stopRumble.motors = 0x0F;
+                    stopRumble.duration = 0xFF;
+                    stopRumble.repeat = 0xEB;
+                    SendGipPacket(wcid, gip::kCmdRumble, 0x00, 0, &stopRumble, sizeof(stopRumble));
+                    CreatePadForClient(wcid);
+
+                    uint16_t vid = 0, pid = 0;
+                    if (pktLen >= 12) {
+                        memcpy(&vid, pkt + 8, 2);
+                        memcpy(&pid, pkt + 10, 2);
+                    }
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), "Gamepad ready (wcid=%u %04x:%04x)", wcid, vid, pid);
+                    PublishStatus("Gamepad active", msg);
+                }
+                break;
+            }
+            case gip::kCmdStatus:
+                if (pktLen >= 1 && (pkt[0] & 0x80U) == 0) {
+                    HandleRemoveClient(wcid, nullptr);
+                    return;
+                }
+                break;
+            case gip::kCmdVirtualKey:
+                if (pktLen >= 2 && pkt[1] == 0x5B) {
+                    c.guideDown = pkt[0] != 0;
+                    if (c.pad && c.reportBytes) {
+                        gip::translateInput(c.reportBytes, c.lastInput, c.guideDown);
+                        c.pad->handleReport(ts, c.reportBuf, gip::kHidReportSize);
+                    }
+                }
+                break;
+            case gip::kCmdInput:
+                if (pktLen >= sizeof(gip::InputPacket)) {
+                    memcpy(&c.lastInput, pkt, sizeof(gip::InputPacket));
+                    if (!c.gotInput) {
+                        c.gotInput = true;
+                        PublishStatus("Gamepad active", "Streaming live gamepad input!");
+                    }
+                    if (c.pad && c.reportBytes) {
+                        gip::translateInput(c.reportBytes, c.lastInput, c.guideDown);
+                        c.pad->handleReport(ts, c.reportBuf, gip::kHidReportSize);
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+void XoneDongle::SendRumble(uint8_t wcid, uint8_t motors, uint8_t lt, uint8_t rt,
+                            uint8_t left, uint8_t right, uint8_t duration,
+                            uint8_t delay, uint8_t repeat) {
+    if (__c11_atomic_load(&ivars->stopping, __ATOMIC_ACQUIRE) || !ivars->workQueue) return;
+    gip::RumblePacket pkt = {};
+    pkt.motors = motors;
+    pkt.leftTrigger = lt;
+    pkt.rightTrigger = rt;
+    pkt.left = left;
+    pkt.right = right;
+    pkt.duration = duration;
+    pkt.delay = delay;
+    pkt.repeat = repeat;
+
+    this->retain();
+    ivars->workQueue->DispatchAsync(^{
+        if (!__c11_atomic_load(&ivars->stopping, __ATOMIC_ACQUIRE)) {
+            SendGipPacket(wcid, gip::kCmdRumble, 0x00, 0, &pkt, sizeof(pkt));
+        }
+        this->release();
+    });
 }
 
 // MARK: - Async RX Loops (default queue)
@@ -1316,27 +1546,15 @@ void XoneDongle::ProcessWlan(const uint8_t *data, uint32_t len) {
 
     if (type == (mt76::kFcFtypeData | mt76::kFcStypeQosData)) {
         __c11_atomic_store(&ivars->lastWlanRxMs, nowMs(), __ATOMIC_RELEASE);
-        if (payloadLen >= 4) {
-            uint8_t gipCmd = payload[0];
-            uint8_t gipOpt = payload[1];
-            uint8_t gipSeq = payload[2];
-            uint8_t gipLen = payload[3];
-            uint16_t vid = 0, pid = 0;
-            if (gipCmd == 0x02 && payloadLen >= 16) {
-                memcpy(&vid, payload + 12, 2);
-                memcpy(&pid, payload + 14, 2);
-            }
+        if (payloadLen >= 4 && payloadLen <= sizeof(GipRxBuf::data)) {
+            GipRxBuf rx = {};
+            rx.wcid = wcid;
+            rx.len = payloadLen;
+            rx.ts = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            memcpy(rx.data, payload, payloadLen);
             this->retain();
             ivars->workQueue->DispatchAsync(^{
-                char msg[96];
-                if (gipCmd == 0x02 && vid != 0) {
-                    snprintf(msg, sizeof(msg), "GIP ANNOUNCE wcid=%u vid=%04x pid=%04x len=%u",
-                             wcid, vid, pid, payloadLen);
-                } else {
-                    snprintf(msg, sizeof(msg), "GIP cmd=0x%02x opt=0x%02x seq=%u len=%u (wcid=%u)",
-                             gipCmd, gipOpt, gipSeq, gipLen, wcid);
-                }
-                PublishStatus("Receiving GIP data", msg);
+                HandleGipRx(rx.wcid, rx.data, rx.len, rx.ts);
                 this->release();
             });
         }

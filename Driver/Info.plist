@@ -34,6 +34,13 @@
 			<integer>1</integer>
 			<key>bInterfaceNumber</key>
 			<integer>0</integer>
+			<key>PadProperties</key>
+			<dict>
+				<key>IOClass</key>
+				<string>AppleUserHIDDevice</string>
+				<key>IOUserClass</key>
+				<string>XonePad</string>
+			</dict>
 		</dict>
 	</dict>
 </dict>
