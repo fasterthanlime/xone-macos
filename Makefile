@@ -28,6 +28,7 @@ install:
 	@test -d "$(APP)" || { echo "Error: $(APP) not found. Run 'make TEAM=...' first."; exit 1; }
 	@codesign --verify --deep --strict "$(APP)"
 	@osascript -e 'tell application "XoneMac" to quit' 2>/dev/null || true
+	@sleep 0.5
 	@rm -rf /Applications/.XoneMac.app.new
 	@ditto "$(APP)" /Applications/.XoneMac.app.new
 	@rm -rf /Applications/XoneMac.app

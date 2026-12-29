@@ -4,11 +4,13 @@
 
 #include <Availability.h>
 #include <DriverKit/IOService.iig>
+#include <DriverKit/IOTimerDispatchSource.iig>
 #include <USBDriverKit/IOUSBHostInterface.iig>
 #include <USBDriverKit/IOUSBHostPipe.iig>
 
 // DriverKit service for the Microsoft Xbox Wireless Adapter (045e:02e6 / 045e:02fe).
-// Stage 1: MT7612U register access, eFuse MAC read, firmware upload, and MCU boot.
+// Stage 2: MT7612U firmware boot, radio init, pairing button/channel scan, client association,
+// and async Bulk IN/OUT frame handling.
 class XoneDongle : public IOService {
 public:
     virtual bool init() override;
@@ -16,19 +18,71 @@ public:
     virtual kern_return_t Start(IOService *provider) override;
     virtual kern_return_t Stop(IOService *provider) override;
 
+protected:
+    virtual void CmdReadDone(OSAction *action TARGET, IOReturn status, uint32_t actualByteCount,
+                             uint64_t completionTimestamp) TYPE(IOUSBHostPipe::CompleteAsyncIO);
+    virtual void WlanReadDone(OSAction *action TARGET, IOReturn status, uint32_t actualByteCount,
+                              uint64_t completionTimestamp) TYPE(IOUSBHostPipe::CompleteAsyncIO);
+    virtual void PairTick(OSAction *action TARGET, uint64_t time)
+        TYPE(IOTimerDispatchSource::TimerOccurred);
+
 private:
     kern_return_t OpenPipes(IOUSBHostInterface *interface) LOCALONLY;
     void BringUp() LOCALONLY;
+    void PublishStatus(const char *status, const char *lastEvent) LOCALONLY;
 
+    // MT7612U register & eFuse I/O
     kern_return_t ReadReg(uint32_t addr, uint32_t *val) LOCALONLY;
     kern_return_t WriteReg(uint32_t addr, uint32_t val) LOCALONLY;
     kern_return_t PollReg(uint32_t addr, uint32_t mask, uint32_t expected) LOCALONLY;
     kern_return_t ReadEfuse(uint16_t addr, uint8_t *out, uint32_t len) LOCALONLY;
+
+    // Firmware load
     kern_return_t Quiesce() LOCALONLY;
     kern_return_t ResetFirmware() LOCALONLY;
     kern_return_t SendFirmwarePart(uint32_t offset, const uint8_t *data, uint32_t len) LOCALONLY;
     kern_return_t LoadFirmware(const uint8_t *fwData, uint32_t fwSize) LOCALONLY;
     kern_return_t WaitKeepalive(uint32_t ms) LOCALONLY;
+
+    // MCU commands & radio init
+    kern_return_t SendBulkOut(const uint8_t *data, uint32_t len) LOCALONLY;
+    kern_return_t SendCommand(uint8_t cmd, const void *payload, uint32_t payloadLen,
+                              bool waitResp) LOCALONLY;
+    kern_return_t SendWlan(const void *frame, uint32_t frameLen) LOCALONLY;
+    kern_return_t WriteBurst(uint32_t regOffset, const void *data, uint32_t len) LOCALONLY;
+    kern_return_t SendMsCommand(uint32_t msCmd, const void *data, uint32_t len) LOCALONLY;
+    kern_return_t SetLedMode(uint32_t mode) LOCALONLY;
+    kern_return_t SetPowerMode(uint32_t mode) LOCALONLY;
+    kern_return_t LoadCr(uint8_t mode) LOCALONLY;
+    kern_return_t Calibrate(uint32_t cal, uint32_t val) LOCALONLY;
+    kern_return_t SwitchChannel(uint32_t chanIdx) LOCALONLY;
+    kern_return_t SetWowTraffic(uint8_t traffic) LOCALONLY;
+    kern_return_t SetWowEnable(bool enable) LOCALONLY;
+    kern_return_t ClearRange(uint32_t start, uint32_t len) LOCALONLY;
+    kern_return_t ClearKeys() LOCALONLY;
+    kern_return_t InitRegisters() LOCALONLY;
+    kern_return_t CalibrateCrystal() LOCALONLY;
+    kern_return_t InitAddress() LOCALONLY;
+    kern_return_t SetIdleTime() LOCALONLY;
+    kern_return_t CalibrateRadio() LOCALONLY;
+    kern_return_t InitChannels() LOCALONLY;
+    kern_return_t InitRadio() LOCALONLY;
+    kern_return_t WriteBeacon(bool pair) LOCALONLY;
+    kern_return_t SetPairing(bool enable) LOCALONLY;
+
+    // Client association & wireless RX
+    kern_return_t PairClient(const uint8_t addr[6]) LOCALONLY;
+    kern_return_t AssociateClient(uint8_t wcid, const uint8_t addr[6]) LOCALONLY;
+    kern_return_t RemoveClientHw(uint8_t wcid) LOCALONLY;
+    void StartRxLoops() LOCALONLY;
+    void SubmitCmdRead(uint32_t slot) LOCALONLY;
+    void SubmitWlanRead(uint32_t slot) LOCALONLY;
+    void ProcessMessage(const uint8_t *data, uint32_t len) LOCALONLY;
+    void ProcessWlan(const uint8_t *data, uint32_t len) LOCALONLY;
+    void HandleTogglePairing(bool enable) LOCALONLY;
+    void HandlePairClient(const uint8_t addr[6]) LOCALONLY;
+    void HandleAddClient(const uint8_t addr[6]) LOCALONLY;
+    void HandleRemoveClient(uint8_t wcid, const uint8_t *addr) LOCALONLY;
 };
 
 #endif

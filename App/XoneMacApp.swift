@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import AppKit
 import GameController
+import IOKit
 import SwiftUI
 import SystemExtensions
 
@@ -8,19 +9,23 @@ import SystemExtensions
 struct XoneMacApp: App {
     @StateObject private var driver = Driver()
     @StateObject private var monitor = ControllerMonitor()
+    @StateObject private var dongle = DongleMonitor()
 
     var body: some Scene {
         Window("XoneMac", id: "main") {
-            ControlView(driver: driver, monitor: monitor, inMenuBar: false)
-                .frame(width: 340)
+            ControlView(driver: driver, monitor: monitor, dongle: dongle, inMenuBar: false)
+                .frame(width: 350)
         }
         .windowResizability(.contentSize)
 
         MenuBarExtra {
-            ControlView(driver: driver, monitor: monitor, inMenuBar: true)
-                .frame(width: 300)
+            ControlView(driver: driver, monitor: monitor, dongle: dongle, inMenuBar: true)
+                .frame(width: 320)
         } label: {
-            MenuBarLabel(count: monitor.controllers.count)
+            MenuBarLabel(
+                count: max(monitor.controllers.count, dongle.clients),
+                pairing: dongle.pairing
+            )
         }
         .menuBarExtraStyle(.window)
     }
@@ -28,22 +33,27 @@ struct XoneMacApp: App {
 
 private struct MenuBarLabel: View {
     let count: Int
+    let pairing: Bool
 
     var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: count > 0 ? "gamecontroller.fill" : "gamecontroller")
+            Image(systemName: pairing ? "dot.radiowaves.left.and.right"
+                  : (count > 0 ? "gamecontroller.fill" : "gamecontroller"))
             if count > 0 {
                 Text("\(count)")
                     .monospacedDigit()
             }
         }
-        .accessibilityLabel(count > 0 ? "XoneMac, \(count) connected" : "XoneMac")
+        .accessibilityLabel(
+            pairing ? "XoneMac, pairing" : (count > 0 ? "XoneMac, \(count) connected" : "XoneMac")
+        )
     }
 }
 
 private struct ControlView: View {
     @ObservedObject var driver: Driver
     @ObservedObject var monitor: ControllerMonitor
+    @ObservedObject var dongle: DongleMonitor
     let inMenuBar: Bool
 
     var body: some View {
@@ -70,12 +80,50 @@ private struct ControlView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Controllers")
+                HStack {
+                    Text("Wireless Adapter")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if dongle.connected {
+                        Text(dongle.pairing ? "Pairing…" : "Ch \(dongle.channel)")
+                            .font(.caption)
+                            .foregroundStyle(dongle.pairing ? .orange : .secondary)
+                    }
+                }
+
+                if dongle.connected {
+                    Text(dongle.status)
+                        .font(.callout)
+                    if !dongle.lastEvent.isEmpty {
+                        Text(dongle.lastEvent)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    HStack {
+                        Text("MAC \(dongle.mac)")
+                        Spacer()
+                        Text("Clients: \(dongle.clients)")
+                    }
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+                } else {
+                    Text("No Xbox Wireless Adapter detected")
+                        .font(.callout)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Gamepads")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 
                 if monitor.controllers.isEmpty {
-                    Text("No controllers connected")
+                    Text("No controllers in GameController")
                         .font(.callout)
                         .foregroundStyle(.tertiary)
                 } else {
@@ -102,10 +150,11 @@ private struct ControlView: View {
                 Button {
                     driver.refreshStatus()
                     monitor.refresh()
+                    dongle.refresh()
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .help("Refresh driver and controller status")
+                .help("Refresh driver and adapter status")
                 .disabled(driver.isBusy)
             }
 
@@ -137,6 +186,7 @@ private struct ControlView: View {
         .onAppear {
             driver.refreshStatus()
             monitor.refresh()
+            dongle.refresh()
         }
     }
 
@@ -149,6 +199,71 @@ private struct ControlView: View {
             if let url = URL(string: raw), NSWorkspace.shared.open(url) {
                 return
             }
+        }
+    }
+}
+
+@MainActor
+final class DongleMonitor: ObservableObject {
+    @Published private(set) var connected = false
+    @Published private(set) var status = ""
+    @Published private(set) var lastEvent = ""
+    @Published private(set) var mac = ""
+    @Published private(set) var channel = 0
+    @Published private(set) var pairing = false
+    @Published private(set) var clients = 0
+
+    private var timer: Timer?
+
+    init() {
+        refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refresh()
+            }
+        }
+    }
+
+    deinit {
+        timer?.invalidate()
+    }
+
+    func refresh() {
+        guard let matching = IOServiceMatching("IOUserService") as NSMutableDictionary? else {
+            return
+        }
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else {
+            return
+        }
+        defer { IOObjectRelease(iter) }
+
+        var found = false
+        while case let service = IOIteratorNext(iter), service != 0 {
+            defer { IOObjectRelease(service) }
+            var propsRef: Unmanaged<CFMutableDictionary>?
+            guard IORegistryEntryCreateCFProperties(service, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+                  let props = propsRef?.takeRetainedValue() as? [String: Any],
+                  (props["IOUserClass"] as? String) == "XoneDongle" else {
+                continue
+            }
+            found = true
+            status = (props["XoneStatus"] as? String) ?? "Attached"
+            lastEvent = (props["XoneLastEvent"] as? String) ?? ""
+            mac = (props["XoneMAC"] as? String) ?? ""
+            channel = (props["XoneChannel"] as? NSNumber)?.intValue ?? 0
+            pairing = (props["XonePairing"] as? Bool) ?? false
+            clients = (props["XoneClients"] as? NSNumber)?.intValue ?? 0
+            break
+        }
+        connected = found
+        if !found {
+            status = ""
+            lastEvent = ""
+            mac = ""
+            channel = 0
+            pairing = false
+            clients = 0
         }
     }
 }
@@ -366,7 +481,7 @@ final class Driver: NSObject, ObservableObject, OSSystemExtensionRequestDelegate
                     : "Restart your Mac to finish turning the driver off."
             } else if active.kind == .activate {
                 self.state = .on
-                self.message = "The driver is on. Unplug and replug the Xbox Wireless Adapter."
+                self.message = "The driver is on. Press the pair button on the dongle to pair a controller."
             } else {
                 self.state = .off
                 self.message = "The driver is off."
