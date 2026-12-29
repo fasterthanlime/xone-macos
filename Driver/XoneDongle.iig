@@ -21,6 +21,7 @@ public:
     void SendRumble(uint8_t wcid, uint8_t motors, uint8_t lt, uint8_t rt,
                     uint8_t left, uint8_t right, uint8_t duration,
                     uint8_t delay, uint8_t repeat) LOCALONLY;
+    bool CopyPendingSerial(char *out, uint32_t outSize) LOCALONLY;
 
 protected:
     virtual void CmdReadDone(OSAction *action TARGET, IOReturn status, uint32_t actualByteCount,
@@ -81,8 +82,8 @@ private:
     void StartRxLoops() LOCALONLY;
     void SubmitCmdRead(uint32_t slot) LOCALONLY;
     void SubmitWlanRead(uint32_t slot) LOCALONLY;
-    void ProcessMessage(const uint8_t *data, uint32_t len) LOCALONLY;
-    void ProcessWlan(const uint8_t *data, uint32_t len) LOCALONLY;
+    void ProcessMessage(const uint8_t *data, uint32_t len, uint64_t ts) LOCALONLY;
+    void ProcessWlan(const uint8_t *data, uint32_t len, uint64_t ts) LOCALONLY;
     void HandleTogglePairing(bool enable) LOCALONLY;
     void HandlePairClient(const uint8_t addr[6]) LOCALONLY;
     void HandleAddClient(const uint8_t addr[6]) LOCALONLY;

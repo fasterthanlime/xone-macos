@@ -69,16 +69,21 @@ kern_return_t IMPL(XonePad, Stop) {
 }
 
 OSDictionary *XonePad::newDeviceDescription() {
-    auto description = OSDictionary::withCapacity(10);
+    auto description = OSDictionary::withCapacity(12);
     if (!description) return nullptr;
     OSDictionarySetUInt64Value(description, "VendorID", 0x045E);
     OSDictionarySetUInt64Value(description, "ProductID", 0x02FD);
+    OSDictionarySetUInt64Value(description, "VersionNumber", 0x0903);
     uint64_t regID = 0;
     GetRegistryEntryID(&regID);
     uint32_t loc = 0x0E000000U | static_cast<uint32_t>(regID & 0xFFFFFFU);
     OSDictionarySetUInt64Value(description, "LocationID", loc);
     OSDictionarySetStringValue(description, "Manufacturer", "Microsoft");
     OSDictionarySetStringValue(description, "Product", "Xbox Wireless Controller");
+    char serial[24] = {};
+    if (ivars->dongle && ivars->dongle->CopyPendingSerial(serial, sizeof(serial))) {
+        OSDictionarySetStringValue(description, "SerialNumber", serial);
+    }
     OSDictionarySetValue(description, "RegisterService", kOSBooleanTrue);
     return description;
 }

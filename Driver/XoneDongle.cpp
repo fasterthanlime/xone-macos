@@ -154,6 +154,7 @@ struct XoneDongle_IVars {
     // Associated wireless clients (workQueue)
     ClientSlot clients[mt76::kMaxClients];
     uint32_t clientCount;
+    char pendingSerial[24];
 
     char statusText[128];
     char lastEventText[128];
@@ -1141,7 +1142,8 @@ void XoneDongle::HandleTogglePairing(bool enable) {
         PublishStatus("Pairing mode active (60s)", "Pairing button pressed");
     } else {
         ivars->pairTimer->WakeAtTime(kIOTimerClockUptimeRaw, UINT64_MAX, 0);
-        PublishStatus("Radio ready", "Pairing disabled");
+        PublishStatus(ivars->clientCount > 0 ? "Gamepad active" : "Radio ready",
+                      "Pairing disabled");
     }
 }
 
@@ -1282,9 +1284,19 @@ kern_return_t XoneDongle::SendGipPacket(uint8_t wcid, uint8_t cmd, uint8_t opts,
     return SendCommand(mt76::kCmdNone, body, off, false);
 }
 
+bool XoneDongle::CopyPendingSerial(char *out, uint32_t outSize) {
+    if (!ivars || !out || outSize == 0 || ivars->pendingSerial[0] == '\0') return false;
+    strlcpy(out, ivars->pendingSerial, outSize);
+    return true;
+}
+
 void XoneDongle::CreatePadForClient(uint8_t wcid) {
     ClientSlot &c = ivars->clients[wcid - 1];
     if (c.pad) return;
+
+    snprintf(ivars->pendingSerial, sizeof(ivars->pendingSerial),
+             "%02X%02X%02X%02X%02X%02X",
+             c.addr[0], c.addr[1], c.addr[2], c.addr[3], c.addr[4], c.addr[5]);
 
     if (!c.reportBuf) {
         kern_return_t r = IOBufferMemoryDescriptor::Create(
@@ -1352,6 +1364,7 @@ void XoneDongle::HandleGipRx(uint8_t wcid, const uint8_t *data, uint32_t len, ui
                     stopRumble.repeat = 0xEB;
                     SendGipPacket(wcid, gip::kCmdRumble, 0x00, 0, &stopRumble, sizeof(stopRumble));
                     CreatePadForClient(wcid);
+                    if (ivars->pairing) HandleTogglePairing(false);
 
                     uint16_t vid = 0, pid = 0;
                     if (pktLen >= 12) {
@@ -1443,7 +1456,7 @@ void IMPL(XoneDongle, CmdReadDone) {
     uint32_t slot = static_cast<RxSlotContext *>(action->GetReference())->index;
     if (status == kIOReturnSuccess && actualByteCount > 0) {
         uint32_t len = actualByteCount <= mt76::kLenCmdPkt ? actualByteCount : mt76::kLenCmdPkt;
-        ProcessMessage(ivars->cmdRxBytes[slot], len);
+        ProcessMessage(ivars->cmdRxBytes[slot], len, completionTimestamp);
     }
     if (status != kIOReturnAborted && status != kIOReturnNoDevice) {
         SubmitCmdRead(slot);
@@ -1455,14 +1468,14 @@ void IMPL(XoneDongle, WlanReadDone) {
     uint32_t slot = static_cast<RxSlotContext *>(action->GetReference())->index;
     if (status == kIOReturnSuccess && actualByteCount > 0) {
         uint32_t len = actualByteCount <= mt76::kLenWlanPkt ? actualByteCount : mt76::kLenWlanPkt;
-        ProcessMessage(ivars->wlanRxBytes[slot], len);
+        ProcessMessage(ivars->wlanRxBytes[slot], len, completionTimestamp);
     }
     if (status != kIOReturnAborted && status != kIOReturnNoDevice) {
         SubmitWlanRead(slot);
     }
 }
 
-void XoneDongle::ProcessMessage(const uint8_t *data, uint32_t len) {
+void XoneDongle::ProcessMessage(const uint8_t *data, uint32_t len, uint64_t ts) {
     if (len < mt76::kCmdHdrLen * 2) return;
     uint32_t info = 0;
     memcpy(&info, data, sizeof(info));
@@ -1481,7 +1494,7 @@ void XoneDongle::ProcessMessage(const uint8_t *data, uint32_t len) {
     uint32_t bodyLen = len - mt76::kCmdHdrLen * 2;
 
     if (port == mt76::kWlanPort) {
-        ProcessWlan(body, bodyLen);
+        ProcessWlan(body, bodyLen, ts);
         return;
     }
     if (port != mt76::kCpuRxPort) return;
@@ -1496,7 +1509,7 @@ void XoneDongle::ProcessMessage(const uint8_t *data, uint32_t len) {
             });
             break;
         case mt76::kEvtPacketRx:
-            ProcessWlan(body, bodyLen);
+            ProcessWlan(body, bodyLen, ts);
             break;
         case mt76::kEvtClientLost:
             if (bodyLen >= 1) {
@@ -1513,7 +1526,7 @@ void XoneDongle::ProcessMessage(const uint8_t *data, uint32_t len) {
     }
 }
 
-void XoneDongle::ProcessWlan(const uint8_t *data, uint32_t len) {
+void XoneDongle::ProcessWlan(const uint8_t *data, uint32_t len, uint64_t ts) {
     if (len < sizeof(mt76::RxWI)) return;
     mt76::RxWI rxwi = {};
     memcpy(&rxwi, data, sizeof(rxwi));
@@ -1550,7 +1563,7 @@ void XoneDongle::ProcessWlan(const uint8_t *data, uint32_t len) {
             GipRxBuf rx = {};
             rx.wcid = wcid;
             rx.len = payloadLen;
-            rx.ts = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            rx.ts = ts;
             memcpy(rx.data, payload, payloadLen);
             this->retain();
             ivars->workQueue->DispatchAsync(^{
